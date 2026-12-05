@@ -146,7 +146,7 @@ public:
         :wxDialog(parent,wxID_ANY,title,wxDefaultPosition,parent->FromDIP(wxSize(790,660)),wxDEFAULT_DIALOG_STYLE|wxRESIZE_BORDER),value_(field),context_(std::move(context)) {
         auto* box=new wxBoxSizer(wxVERTICAL);auto* reference=new wxBoxSizer(wxHORIZONTAL);
         reference->Add(new wxStaticText(this,wxID_ANY,"TLK reference (-1 = none)"),0,wxALIGN_CENTER_VERTICAL|wxALL,6);
-        reference_=new wxTextCtrl(this,wxID_ANY,field.strref==0xffffffffu?"-1":wxString::Format("%u",field.strref),wxDefaultPosition,FromDIP(wxSize(130,-1)));reference->Add(reference_,0,wxALL,6);
+        reference_=new wxTextCtrl(this,wxID_ANY,field.strref==0xffffffffu?wxString("-1"):wxString::Format("%u",field.strref),wxDefaultPosition,FromDIP(wxSize(130,-1)));reference->Add(reference_,0,wxALL,6);
         auto* load=new wxButton(this,wxID_ANY,"Load TLK...");reference->Add(load,0,wxALL,6);box->Add(reference,0,wxEXPAND);
         language_=new wxChoice(this,wxID_ANY);box->Add(language_,0,wxEXPAND|wxALL,6);
         auto* actions=new wxBoxSizer(wxHORIZONTAL);add_=new wxButton(this,wxID_ANY,"Add override");remove_=new wxButton(this,wxID_ANY,"Use TLK");tokens_=new wxButton(this,wxID_ANY,"Insert token...");
