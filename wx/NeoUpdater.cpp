@@ -14,6 +14,7 @@
 #include <wx/zipstrm.h>
 
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -126,7 +127,8 @@ std::string runCommand(const std::string& command) {
 #endif
 
 fs::path prepareUpdate(const fs::path& archive, const fs::path& stage,
-                       const wxString& application, const wxString& expectedHash) {
+                       const Package& package, const wxString& expectedHash) {
+    const auto application = wxui::toWx(package.application);
 #if defined(_WIN32)
     const auto hash = archiveHash(archive);
 #elif defined(__APPLE__)
@@ -141,43 +143,61 @@ fs::path prepareUpdate(const fs::path& archive, const fs::path& stage,
 #if defined(__APPLE__)
     const auto contents = stage / "contents";
     runCommand("/usr/bin/ditto -x -k " + shellQuote(archive) + " " + shellQuote(contents) + " 2>&1");
-    return contents / neosettings::pathFromWx(application + ".app");
+    const auto bundle = contents / neosettings::pathFromWx(application + ".app");
+    if (!fs::is_directory(bundle))
+        throw std::runtime_error("The update ZIP does not contain the application bundle.");
+    return bundle;
 #else
+#if defined(_WIN32)
+    std::vector<wxString> remaining{application + ".exe"};
+    for (const auto& name : package.windowsCompanions) remaining.push_back(wxui::toWx(name));
+#endif
     wxFFileInputStream file(neosettings::pathToWx(archive));
     wxZipInputStream zip(file);
     std::unique_ptr<wxZipEntry> entry;
     while (entry.reset(zip.GetNextEntry()), entry) {
 #if defined(_WIN32)
-        const bool program = entry->GetName() == application + ".exe";
+        const auto required = std::find(remaining.begin(), remaining.end(), entry->GetName());
+        if (required == remaining.end()) continue;
+        const auto binary = stage / neosettings::pathFromWx(*required);
 #else
         const bool program = entry->GetName().StartsWith(application + "-") &&
                              entry->GetName().EndsWith(".AppImage");
-#endif
         if (!program) continue;
         const auto binary = stage / "replacement";
+#endif
         wxFFileOutputStream output(neosettings::pathToWx(binary));
         zip.Read(output);
         const bool written = output.IsOk();
         if (!output.Close() || !written || !zip.Eof())
             throw std::runtime_error("Could not extract the update.");
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        remaining.erase(required);
+#else
         fs::permissions(binary, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec |
                                 fs::perms::group_read | fs::perms::group_exec |
                                 fs::perms::others_read | fs::perms::others_exec);
-#endif
         return binary;
+#endif
     }
+#if defined(_WIN32)
+    if (!remaining.empty())
+        throw std::runtime_error("The update ZIP is missing " + wxui::toStd(remaining.front()) + ".");
+    return stage / neosettings::pathFromWx(application + ".exe");
+#else
     throw std::runtime_error("The update ZIP does not contain the application.");
+#endif
 #endif
 }
 
 class Updater final : public wxDialog {
 public:
-    Updater(wxFrame& frame, wxString application, wxString version, PrepareRestart prepareRestart)
+    Updater(wxFrame& frame, wxString application, wxString version, PrepareRestart prepareRestart,
+            Package package)
         : wxDialog(&frame, wxID_ANY, application + " Updates", wxDefaultPosition, wxDefaultSize,
                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
           frame_(frame), application_(std::move(application)), version_(std::move(version)),
-          prepareRestart_(std::move(prepareRestart)),
+          prepareRestart_(std::move(prepareRestart)), package_(std::move(package)),
           session_(wxWebSession::New()), timer_(this) {
 #if !defined(_WIN32) && !defined(__APPLE__)
         wxString appimage;
@@ -370,7 +390,7 @@ private:
                 const auto& assets = release.at("assets").asArray();
                 for (const auto& asset : assets) {
                     const auto name = wxui::toWx(asset.at("name").asString());
-                    if (name.EndsWith(packageSuffix())) {
+                    if (name.StartsWith(wxui::toWx(package_.application) + "-") && name.EndsWith(packageSuffix())) {
                         package = name;
                         downloadUrl_ = wxui::toWx(asset.at("browser_download_url").asString());
                     }
@@ -395,7 +415,7 @@ private:
                 phase_ = Phase::Preparing;
                 status_->SetLabel("Verifying and preparing update...");
                 preparing_ = std::async(std::launch::async, prepareUpdate,
-                    archive, stage_, application_, expectedHash_);
+                    archive, stage_, package_, expectedHash_);
             }
         } catch (const std::exception& error) { failed(wxui::toWx(error.what())); }
     }
@@ -453,7 +473,8 @@ private:
     void restart() {
 #if defined(_WIN32)
         const auto script = stage_ / "install.ps1";
-        const wxString text = R"(param([int]$ParentId, [string]$Source, [string]$Target, [string]$Work)
+        const wxString text = R"(param([int]$ParentId, [string]$Source, [string]$Target, [string]$Work,
+                              [string[]]$Companions = @())
 $ErrorActionPreference = 'Stop'
 try {
     Add-Type @'
@@ -464,9 +485,42 @@ public static class NeoUpdateNative {
 }
 '@
     Wait-Process -Id $ParentId -ErrorAction SilentlyContinue
-    # Same-volume replacement, with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
-    if (![NeoUpdateNative]::MoveFileExW($Source, $Target, 9)) {
-        throw [System.ComponentModel.Win32Exception]::new([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    $updates = @()
+    foreach ($name in $Companions) {
+        $updates += @{ Source = Join-Path $Work $name; Target = Join-Path ([System.IO.Path]::GetDirectoryName($Target)) $name }
+    }
+    $updates += @{ Source = $Source; Target = $Target }
+    # Multi-file updates keep originals for rollback. The GUI is replaced last.
+    if ($Companions.Count) {
+        for ($i = 0; $i -lt $updates.Count; ++$i) {
+            $item = $updates[$i]
+            $item.Backup = Join-Path $Work "original-$i"
+            $item.Existed = Test-Path -LiteralPath $item.Target
+            if ($item.Existed) { Copy-Item -LiteralPath $item.Target -Destination $item.Backup }
+        }
+    }
+    $changed = 0
+    try {
+        foreach ($item in $updates) {
+            # Same-volume replacement, with REPLACE_EXISTING | WRITE_THROUGH.
+            if (![NeoUpdateNative]::MoveFileExW($item.Source, $item.Target, 9)) {
+                throw [System.ComponentModel.Win32Exception]::new([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+            }
+            ++$changed
+        }
+    } catch {
+        $failure = $_.Exception.Message
+        for ($i = $changed - 1; $i -ge 0; --$i) {
+            $item = $updates[$i]
+            try {
+                if ($item.Existed) {
+                    if (![NeoUpdateNative]::MoveFileExW($item.Backup, $item.Target, 9)) {
+                        throw [System.ComponentModel.Win32Exception]::new([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+                    }
+                } else { Remove-Item -LiteralPath $item.Target }
+            } catch { $failure += "`r`nCould not restore " + $item.Target + ': ' + $_.Exception.Message }
+        }
+        throw $failure
     }
     Start-Process -FilePath $Target -WorkingDirectory ([System.IO.Path]::GetDirectoryName($Target))
     Remove-Item -LiteralPath $Work -Recurse -Force
@@ -480,9 +534,17 @@ public static class NeoUpdateNative {
 )";
         wxFFile file(neosettings::pathToWx(script), "wb");
         if (!file.Write(text) || !file.Close()) throw std::runtime_error("Could not write the update installer.");
-        const wxString command = "& " + powershellQuote(script) + " -ParentId " +
+        wxString command = "& " + powershellQuote(script) + " -ParentId " +
             std::to_string(wxGetProcessId()) + " -Source " + powershellQuote(prepared_) +
             " -Target " + powershellQuote(target_) + " -Work " + powershellQuote(stage_);
+        if (!package_.windowsCompanions.empty()) {
+            command += " -Companions @(";
+            for (std::size_t i = 0; i < package_.windowsCompanions.size(); ++i) {
+                if (i) command += ",";
+                command += powershellQuote(neosettings::pathFromUtf8(package_.windowsCompanions[i]));
+            }
+            command += ")";
+        }
         const auto encoded = wxui::toWx(powershellCommand(command));
         std::vector<std::wstring> args = {L"powershell.exe", L"-NoProfile", L"-NonInteractive",
             L"-ExecutionPolicy", L"Bypass", L"-EncodedCommand", encoded.AfterLast(' ').ToStdWstring()};
@@ -576,6 +638,7 @@ error=$(rm -rf -- "$work" 2>&1) || report_error 'remove the update files' "$erro
     wxFrame& frame_;
     wxString application_, version_, downloadUrl_, checksumUrl_, expectedHash_;
     PrepareRestart prepareRestart_;
+    Package package_;
     wxWebSession session_;
     wxWebRequest request_;
     wxTimer timer_;
@@ -591,7 +654,8 @@ error=$(rm -rf -- "$work" 2>&1) || report_error 'remove the update files' "$erro
 } // namespace
 
 void install(wxFrame& frame, const char* application, const char* version,
-             PrepareRestart prepareRestart) {
+             PrepareRestart prepareRestart, Package package) {
+    if (package.application.empty()) package.application = application;
     auto* bar = frame.GetMenuBar();
     if (!bar) { bar = new wxMenuBar; frame.SetMenuBar(bar); }
     const auto index = bar->FindMenu("Help");
@@ -603,7 +667,7 @@ void install(wxFrame& frame, const char* application, const char* version,
     const neosettings::ConfigStore settings(application);
     startup->Check(settings.readBool("Updates/CheckOnStartup", true));
     auto* updater = new Updater(frame, wxString::FromUTF8(application), wxString::FromUTF8(version),
-                                std::move(prepareRestart));
+                                std::move(prepareRestart), std::move(package));
     frame.Bind(wxEVT_MENU, [updater](wxCommandEvent&) { updater->check(false); }, checkId);
     frame.Bind(wxEVT_MENU, [settings](wxCommandEvent& event) {
         settings.writeBool("Updates/CheckOnStartup", event.IsChecked());
