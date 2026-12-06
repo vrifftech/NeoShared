@@ -315,7 +315,9 @@ public:
         const std::string group = "MRU/Paths/" + trimSlashes(name);
         wxConfig config(toWx(configName_));
         wxString value;
-        for (std::size_t i = 0; i < maxItems; ++i) {
+        const long count = config.ReadLong(toWx(group + "/Count"), 0);
+        // maxItems may be unlimited; only visit entries written by setRecentPaths.
+        for (long i = 0; i < count && static_cast<std::size_t>(i) < maxItems; ++i) {
             if (config.Read(toWx(group + "/" + std::to_string(i)), &value) && !value.empty()) {
                 addUnique(pathFromWx(value));
             }
