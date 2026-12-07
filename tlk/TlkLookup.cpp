@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -272,10 +274,8 @@ void TlkLookup::clear() {
     filename_.clear();
     languageId_ = 0;
     textEncoding_ = TextEncoding::Windows1252;
-    strings_.clear();
-    textByteCounts_.clear();soundLengths_.clear();
-    flags_.clear(); classicV30_ = false; nativeEncodingUsable_ = false;
-    sparseStrings_.clear();
+    contents_.reset();
+    classicV30_ = false; nativeEncodingUsable_ = false;
 }
 
 void TlkLookup::load(const std::filesystem::path& file) { loadImpl(file, std::nullopt); }
@@ -283,6 +283,35 @@ void TlkLookup::load(const std::filesystem::path& file, TextEncoding interpretat
     loadImpl(file, interpretation);
 }
 void TlkLookup::loadImpl(const std::filesystem::path& file, std::optional<TextEncoding> interpretation) {
+    // Decoded contents are immutable. Existing readers retain their revision.
+    struct CachedTable {
+        std::uintmax_t size;
+        std::filesystem::file_time_type modified;
+        TlkLookup lookup;
+    };
+    static std::mutex mutex;
+    static std::map<std::pair<std::filesystem::path,std::optional<TextEncoding>>,CachedTable> tables;
+    clear();
+    const auto key=std::make_pair(std::filesystem::canonical(file),interpretation);
+    const auto size=std::filesystem::file_size(key.first);
+    const auto modified=std::filesystem::last_write_time(key.first);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto found=tables.find(key);
+        if(found!=tables.end() && found->second.size==size && found->second.modified==modified) {
+            *this=found->second.lookup;filename_=file;return;
+        }
+    }
+    readFile(key.first,interpretation);filename_=file;
+    if(std::filesystem::file_size(key.first)!=size || std::filesystem::last_write_time(key.first)!=modified) {
+        clear();throw std::runtime_error("Talk table changed while loading: "+neoshared::pathToUtf8(file));
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    tables.insert_or_assign(key,CachedTable{size,modified,*this});
+}
+
+void TlkLookup::readFile(const std::filesystem::path& file, std::optional<TextEncoding> interpretation) {
+    auto contents=std::make_shared<Contents>();
     std::ifstream probeInput(file, std::ios::binary);
     if (!probeInput) throw std::runtime_error("Unable to open TLK file: " + file.string());
 
@@ -297,9 +326,9 @@ void TlkLookup::loadImpl(const std::filesystem::path& file, std::optional<TextEn
         std::string(probe.data() + 12, probe.data() + 16) == "TLK " &&
         std::string(probe.data() + 16, probe.data() + 20) == "V0.5";
 
-    clear();
+    contents_=contents;
     if (isGff4TlkV05) {
-        sparseStrings_ = loadGff4TlkV05(file);
+        contents->sparseStrings = loadGff4TlkV05(file);
         textEncoding_ = TextEncoding::Utf8;
         filename_ = file;
         loaded_ = true;
@@ -313,22 +342,22 @@ void TlkLookup::loadImpl(const std::filesystem::path& file, std::optional<TextEn
     nativeEncodingUsable_ = table.hasNativeTextEncoding();
     languageId_ = table.supportsLanguageId() ? table.language() : 0u;
     if (table.hasSparseStrRefs()) {
-        sparseStrings_.reserve(table.entries().size());
+        contents->sparseStrings.reserve(table.entries().size());
         for (const TalkString& entry : table.entries()) {
-            sparseStrings_[entry.strRef] = entry.text;
+            contents->sparseStrings[entry.strRef] = entry.text;
         }
     } else {
-        strings_.resize(table.entries().size());
-        flags_.resize(table.entries().size());
-        textByteCounts_.resize(table.entries().size());soundLengths_.resize(table.entries().size());
+        contents->strings.resize(table.entries().size());
+        contents->flags.resize(table.entries().size());
+        contents->textByteCounts.resize(table.entries().size());contents->soundLengths.resize(table.entries().size());
         for (const TalkString& entry : table.entries()) {
-            if (entry.strRef >= strings_.size()) {
+            if (entry.strRef >= contents->strings.size()) {
                 throw std::runtime_error("TLK entry index exceeds the declared string table size.");
             }
-            strings_[static_cast<std::size_t>(entry.strRef)] = entry.text;
-            flags_[static_cast<std::size_t>(entry.strRef)] = entry.flags;
-            textByteCounts_[static_cast<std::size_t>(entry.strRef)] = entry.stringSize;
-            soundLengths_[static_cast<std::size_t>(entry.strRef)] = entry.soundLength;
+            contents->strings[static_cast<std::size_t>(entry.strRef)] = entry.text;
+            contents->flags[static_cast<std::size_t>(entry.strRef)] = entry.flags;
+            contents->textByteCounts[static_cast<std::size_t>(entry.strRef)] = entry.stringSize;
+            contents->soundLengths[static_cast<std::size_t>(entry.strRef)] = entry.soundLength;
         }
     }
 
@@ -338,12 +367,12 @@ void TlkLookup::loadImpl(const std::filesystem::path& file, std::optional<TextEn
 
 std::optional<std::string> TlkLookup::resolveRaw(std::uint32_t strref) const {
     if (!loaded_ || strref == 0xFFFFFFFFu) return std::nullopt;
-    if (!strings_.empty()) {
-        if (strref >= strings_.size()) return std::nullopt;
-        return strings_[static_cast<std::size_t>(strref)];
+    if (!contents_->strings.empty()) {
+        if (strref >= contents_->strings.size()) return std::nullopt;
+        return contents_->strings[static_cast<std::size_t>(strref)];
     }
-    const auto found = sparseStrings_.find(strref);
-    if (found == sparseStrings_.end()) return std::nullopt;
+    const auto found = contents_->sparseStrings.find(strref);
+    if (found == contents_->sparseStrings.end()) return std::nullopt;
     return found->second;
 }
 
@@ -369,15 +398,15 @@ TlkResolution TlkLookup::resolveEntry(std::uint32_t strref) const {
     if (!raw) return result;
     if (classicV30_) {
         if (!nativeEncodingUsable_) { result.status = TlkResolutionStatus::EncodingUnavailable; return result; }
-        result.flags = flags_.at(static_cast<std::size_t>(strref));
-        result.rawTextByteCount=textByteCounts_.at(static_cast<std::size_t>(strref));
+        result.flags = contents_->flags.at(static_cast<std::size_t>(strref));
+        result.rawTextByteCount=contents_->textByteCounts.at(static_cast<std::size_t>(strref));
         // ASCII spaces retain one byte in classic source encodings and UTF-8.
         // Subtract their decoded edge counts from the original encoded size.
-        const auto& value=strings_.at(static_cast<std::size_t>(strref));
+        const auto& value=contents_->strings.at(static_cast<std::size_t>(strref));
         const auto first=value.find_first_not_of(' '),last=value.find_last_not_of(' ');
         result.rawTrimmedTextByteCount=first==std::string::npos?0u:
             *result.rawTextByteCount-first-(value.size()-last-1u);
-        result.soundLength=soundLengths_.at(static_cast<std::size_t>(strref));
+        result.soundLength=contents_->soundLengths.at(static_cast<std::size_t>(strref));
         if (result.flags & SKIP_ENTRY) { result.status = TlkResolutionStatus::Skipped; return result; }
         if (!(result.flags & TEXT_PRESENT)) { result.status = TlkResolutionStatus::TextNotPresent; return result; }
         if (raw->find('\0') != std::string::npos) { result.status = TlkResolutionStatus::EmbeddedNul; return result; }

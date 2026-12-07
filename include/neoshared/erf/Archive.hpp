@@ -184,6 +184,8 @@ public:
     // Logical current document view: staged replacements take priority. Original
     // read_resource() remains available to patch comparisons needing disk entries.
     std::vector<std::uint8_t> read_current_resource(const std::string& name);
+    // Cached snapshots must still reject changed backing or staged files.
+    void validate_sources() const;
     void extract_current_resource(const std::string& name, const std::filesystem::path& output);
     std::vector<std::filesystem::path> staged_input_paths() const { return new_files_; }
     void get_resource(const std::string& resref, std::uint16_t res_type, std::filesystem::path filename = {});

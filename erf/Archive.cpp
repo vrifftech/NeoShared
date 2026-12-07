@@ -4146,6 +4146,14 @@ std::vector<std::uint8_t> ErfArchive::read_resource_by_name(
     }
 }
 
+void ErfArchive::validate_sources() const {
+    if (!reader_backed_ && !newfile_ && !same_regular_file_revision(filename_, loaded_file_identity_))
+        throw ErfError("Archive changed; reopen it before capturing resources.");
+    for (std::size_t i=0;i<new_files_.size();++i)
+        if (!same_regular_file_revision(new_files_[i],new_file_identities_.at(i)))
+            throw ErfError("Staged input changed; add it again before capturing resources.");
+}
+
 std::optional<std::size_t> ErfArchive::staged_index_for_name(const std::string& name) const {
     if (filename_based_resources()) {
         const auto key = normalized_filename_resource_key(name, disk_format_);

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -34,7 +35,7 @@ public:
     std::uint32_t languageId() const noexcept { return languageId_; }
     bool isClassicV30() const noexcept { return classicV30_; }
     TextEncoding textEncoding() const noexcept { return textEncoding_; }
-    std::size_t count() const noexcept { return strings_.empty() ? sparseStrings_.size() : strings_.size(); }
+    std::size_t count() const noexcept { return contents_ ? (contents_->strings.empty() ? contents_->sparseStrings.size() : contents_->strings.size()) : 0; }
 
     // Exact index / sparse ID. Raw access is for inspection, not dialogue text.
     std::optional<std::string> resolveRaw(std::uint32_t strref) const;
@@ -45,17 +46,20 @@ public:
 
 private:
     void loadImpl(const std::filesystem::path& file, std::optional<TextEncoding> interpretation);
+    void readFile(const std::filesystem::path& file, std::optional<TextEncoding> interpretation);
     bool loaded_ = false;
     bool classicV30_ = false;
     bool nativeEncodingUsable_ = false;
     std::filesystem::path filename_;
     std::uint32_t languageId_ = 0;
     TextEncoding textEncoding_ = TextEncoding::Windows1252;
-    std::vector<std::string> strings_;
-    std::vector<std::uint32_t> flags_;
-    std::vector<std::uint32_t> textByteCounts_;
-    std::vector<float> soundLengths_;
-    std::unordered_map<std::uint32_t, std::string> sparseStrings_;
+    struct Contents {
+        std::vector<std::string> strings;
+        std::vector<std::uint32_t> flags, textByteCounts;
+        std::vector<float> soundLengths;
+        std::unordered_map<std::uint32_t, std::string> sparseStrings;
+    };
+    std::shared_ptr<const Contents> contents_;
 };
 
 // Explicit KotOR context only: caller supplies table order, language and variant.
