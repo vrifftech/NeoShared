@@ -492,103 +492,34 @@ bool startsWithI(const std::string& text, const std::string& prefix) {
     return lowerAscii(text.substr(0u, prefix.size())) == lowerAscii(prefix);
 }
 
-bool isTokenBoundary(char ch) {
-    const unsigned char value = static_cast<unsigned char>(ch);
-    return !std::isalnum(value) && ch != '_';
+bool isNumberedInstructionKey(const std::string& key,
+                              const std::string& prefix) {
+    if (!startsWithI(key, prefix) || key.size() == prefix.size()) return false;
+    return std::all_of(key.begin() + static_cast<std::ptrdiff_t>(prefix.size()),
+                       key.end(),
+                       [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
-std::set<std::size_t> tokenIndicesInText(const std::string& text, const std::string& prefix) {
-    std::set<std::size_t> result;
-    const std::string lowerText = lowerAscii(text);
-    const std::string lowerPrefix = lowerAscii(prefix);
-    for (std::size_t pos = 0; pos + lowerPrefix.size() < lowerText.size(); ++pos) {
-        if (lowerText.compare(pos, lowerPrefix.size(), lowerPrefix) != 0) continue;
-        if (pos > 0u && !isTokenBoundary(lowerText[pos - 1u])) continue;
-        const std::size_t digitsBegin = pos + lowerPrefix.size();
-        std::size_t digitsEnd = digitsBegin;
-        while (digitsEnd < lowerText.size() && std::isdigit(static_cast<unsigned char>(lowerText[digitsEnd]))) ++digitsEnd;
-        if (digitsEnd == digitsBegin) continue;
-        if (digitsEnd < lowerText.size() && !isTokenBoundary(lowerText[digitsEnd])) continue;
-        result.insert(static_cast<std::size_t>(std::stoull(lowerText.substr(digitsBegin, digitsEnd - digitsBegin))));
-        pos = digitsEnd - 1u;
-    }
-    return result;
+std::optional<std::size_t> tokenIndex(const std::string& text, const std::string& prefix) {
+    if (!isNumberedInstructionKey(text, prefix)) return std::nullopt;
+    return static_cast<std::size_t>(std::stoull(text.substr(prefix.size())));
 }
 
-std::string remapTokensInText(const std::string& text,
-                              const std::string& prefix,
-                              const std::map<std::size_t, std::size_t>& mapping) {
-    if (mapping.empty()) return text;
-    const std::string lowerText = lowerAscii(text);
-    const std::string lowerPrefix = lowerAscii(prefix);
-    std::string output;
-    output.reserve(text.size());
-    std::size_t cursor = 0u;
-    while (cursor < text.size()) {
-        std::size_t found = lowerText.find(lowerPrefix, cursor);
-        if (found == std::string::npos) {
-            output.append(text, cursor, std::string::npos);
-            break;
-        }
-        const bool leftBoundary = found == 0u || isTokenBoundary(lowerText[found - 1u]);
-        std::size_t digitsEnd = found + lowerPrefix.size();
-        while (digitsEnd < lowerText.size() && std::isdigit(static_cast<unsigned char>(lowerText[digitsEnd]))) ++digitsEnd;
-        const bool hasDigits = digitsEnd > found + lowerPrefix.size();
-        const bool rightBoundary = digitsEnd == lowerText.size() || isTokenBoundary(lowerText[digitsEnd]);
-        if (!leftBoundary || !hasDigits || !rightBoundary) {
-            output.append(text, cursor, found - cursor + 1u);
-            cursor = found + 1u;
-            continue;
-        }
-        const std::size_t oldIndex = static_cast<std::size_t>(std::stoull(
-            lowerText.substr(found + lowerPrefix.size(), digitsEnd - found - lowerPrefix.size())));
-        const auto replacement = mapping.find(oldIndex);
-        output.append(text, cursor, found - cursor);
-        if (replacement == mapping.end()) output.append(text, found, digitsEnd - found);
-        else output += prefix + std::to_string(replacement->second);
-        cursor = digitsEnd;
-    }
-    return output;
+std::optional<std::size_t> captureIndex(const std::string& key, const std::string& value) {
+    if (!iequals(value, "ListIndex") && !iequals(value, "!FieldPath")) return std::nullopt;
+    return tokenIndex(key, "2DAMEMORY");
 }
 
-std::set<std::size_t> collectDocumentTokens(const ParsedIniDocument& doc, const std::string& prefix) {
-    std::set<std::size_t> result;
-    for (const auto& section : doc.sections) {
-        for (const auto& entry : section.entries) {
-            const auto keyTokens = tokenIndicesInText(entry.key, prefix);
-            const auto valueTokens = tokenIndicesInText(entry.value, prefix);
-            result.insert(keyTokens.begin(), keyTokens.end());
-            result.insert(valueTokens.begin(), valueTokens.end());
-        }
-    }
-    return result;
-}
+using TokenMap = std::map<std::size_t, std::size_t>;
 
-std::set<std::size_t> collectProjectTokens(const PatchProject& project, const std::string& prefix) {
-    std::set<std::size_t> result;
-    for (const auto& section : project.sections) {
-        for (const auto& entry : section.entries) {
-            const auto keyTokens = tokenIndicesInText(entry.key, prefix);
-            const auto valueTokens = tokenIndicesInText(entry.value, prefix);
-            result.insert(keyTokens.begin(), keyTokens.end());
-            result.insert(valueTokens.begin(), valueTokens.end());
-        }
-    }
-    return result;
-}
-
-std::map<std::size_t, std::size_t> allocateTokenMap(const std::set<std::size_t>& existing,
-                                                    const std::set<std::size_t>& incoming,
-                                                    std::size_t minimum,
-                                                    const std::set<std::size_t>& preserved = {}) {
+TokenMap allocateTokenMap(const std::set<std::size_t>& existing,
+                          const std::set<std::size_t>& incoming,
+                          std::size_t minimum,
+                          TokenMap mapping) {
     std::set<std::size_t> reserved = existing;
-    std::map<std::size_t, std::size_t> mapping;
     std::size_t next = minimum;
     for (const std::size_t oldIndex : incoming) {
-        if (preserved.count(oldIndex) != 0u) {
-            mapping[oldIndex] = oldIndex;
-            continue;
-        }
+        if (mapping.count(oldIndex)) continue;
         if (oldIndex >= minimum && reserved.count(oldIndex) == 0u) {
             mapping[oldIndex] = oldIndex;
             reserved.insert(oldIndex);
@@ -602,209 +533,24 @@ std::map<std::size_t, std::size_t> allocateTokenMap(const std::set<std::size_t>&
     return mapping;
 }
 
-void applyProjectTokenMap(PatchProject& project,
-                          const std::string& prefix,
-                          const std::map<std::size_t, std::size_t>& mapping) {
-    for (auto& section : project.sections) {
-        for (auto& entry : section.entries) {
-            entry.key = remapTokensInText(entry.key, prefix, mapping);
-            entry.value = remapTokensInText(entry.value, prefix, mapping);
-        }
+TokenMap existingStrRefs(const PatchProject& project, const ParsedIniDocument& existing) {
+    const auto* incoming = project.findSection("TLKList");
+    const auto* installed = existing.findUniqueSection("TLKList");
+    if (!incoming || !installed) return {};
+
+    std::unordered_map<std::string, std::size_t> byValue;
+    for (const auto& entry : installed->entries) {
+        const auto id = tokenIndex(entry.key, "StrRef");
+        if (id) byValue.emplace(entry.value, *id);
     }
-}
-
-void remapProjectTokens(PatchProject& project,
-                        const ParsedIniDocument& existing,
-                        const std::string& prefix,
-                        std::size_t minimum,
-                        const std::set<std::size_t>& preserved = {}) {
-    const auto mapping = allocateTokenMap(collectDocumentTokens(existing, prefix),
-                                          collectProjectTokens(project, prefix),
-                                          minimum,
-                                          preserved);
-    applyProjectTokenMap(project, prefix, mapping);
-}
-
-struct TokenReference {
-    std::string prefix;
-    std::size_t index = 0u;
-};
-
-struct TokenizedIniText {
-    std::string shape;
-    std::vector<TokenReference> references;
-};
-
-bool parseTokenAt(const std::string& text,
-                  std::size_t position,
-                  const std::string& prefix,
-                  std::size_t& end,
-                  std::size_t& index) {
-    if (position + prefix.size() >= text.size()) return false;
-    if (position > 0u && !isTokenBoundary(text[position - 1u])) return false;
-    for (std::size_t offset = 0u; offset < prefix.size(); ++offset) {
-        const unsigned char lhs = static_cast<unsigned char>(text[position + offset]);
-        const unsigned char rhs = static_cast<unsigned char>(prefix[offset]);
-        if (std::tolower(lhs) != std::tolower(rhs)) return false;
-    }
-    const std::size_t digitsBegin = position + prefix.size();
-    end = digitsBegin;
-    while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) ++end;
-    if (end == digitsBegin) return false;
-    if (end < text.size() && !isTokenBoundary(text[end])) return false;
-    index = static_cast<std::size_t>(std::stoull(text.substr(digitsBegin, end - digitsBegin)));
-    return true;
-}
-
-TokenizedIniText tokenizeIniText(const std::string& text, bool foldCase) {
-    static const std::array<std::string, 2u> prefixes = {"2DAMEMORY", "StrRef"};
-    TokenizedIniText result;
-    result.shape.reserve(text.size());
-    for (std::size_t cursor = 0u; cursor < text.size();) {
-        bool found = false;
-        for (const auto& prefix : prefixes) {
-            std::size_t end = cursor;
-            std::size_t index = 0u;
-            if (!parseTokenAt(text, cursor, prefix, end, index)) continue;
-            result.shape += prefix + "#";
-            result.references.push_back({prefix, index});
-            cursor = end;
-            found = true;
-            break;
-        }
-        if (found) continue;
-        const unsigned char value = static_cast<unsigned char>(text[cursor]);
-        result.shape.push_back(foldCase ? static_cast<char>(std::tolower(value)) : text[cursor]);
-        ++cursor;
+    TokenMap result;
+    for (const auto& entry : incoming->entries) {
+        const auto id = tokenIndex(entry.key, "StrRef");
+        if (!id) continue;
+        const auto match = byValue.find(encodeIniText(entry.value));
+        if (match != byValue.end()) result.emplace(*id, match->second);
     }
     return result;
-}
-
-struct TokenizedIniEntry {
-    std::string shape;
-    std::vector<TokenReference> references;
-};
-
-TokenizedIniEntry tokenizeIniEntry(const std::string& key, const std::string& encodedValue) {
-    const auto tokenizedKey = tokenizeIniText(key, true);
-    const auto tokenizedValue = tokenizeIniText(encodedValue, false);
-    TokenizedIniEntry result;
-    result.shape = tokenizedKey.shape + '\x1f' + tokenizedValue.shape;
-    result.references = tokenizedKey.references;
-    result.references.insert(result.references.end(),
-                             tokenizedValue.references.begin(),
-                             tokenizedValue.references.end());
-    return result;
-}
-
-struct TokenReuseMaps {
-    std::map<std::size_t, std::size_t> twoDa;
-    std::map<std::size_t, std::size_t> reverseTwoDa;
-    std::map<std::size_t, std::size_t> strRef;
-    std::map<std::size_t, std::size_t> reverseStrRef;
-};
-
-bool recordTokenReuse(TokenReuseMaps& maps,
-                      const TokenReference& incoming,
-                      const TokenReference& existing) {
-    if (!iequals(incoming.prefix, existing.prefix)) return false;
-    auto* forward = iequals(incoming.prefix, "2DAMEMORY") ? &maps.twoDa : &maps.strRef;
-    auto* reverse = iequals(incoming.prefix, "2DAMEMORY") ? &maps.reverseTwoDa : &maps.reverseStrRef;
-    const auto current = forward->find(incoming.index);
-    if (current != forward->end() && current->second != existing.index) return false;
-    const auto owner = reverse->find(existing.index);
-    if (owner != reverse->end() && owner->second != incoming.index) return false;
-    (*forward)[incoming.index] = existing.index;
-    (*reverse)[existing.index] = incoming.index;
-    return true;
-}
-
-bool tokenEquivalentSections(const ParsedIniSection& existing,
-                             const IniSection& incoming,
-                             const TokenReuseMaps& initial,
-                             TokenReuseMaps& result) {
-    if (existing.entries.size() != incoming.entries.size()) return false;
-
-    std::vector<TokenizedIniEntry> existingEntries;
-    std::vector<TokenizedIniEntry> incomingEntries;
-    existingEntries.reserve(existing.entries.size());
-    incomingEntries.reserve(incoming.entries.size());
-    std::map<std::string, std::vector<std::size_t>> existingGroups;
-    std::map<std::string, std::vector<std::size_t>> incomingGroups;
-
-    for (std::size_t index = 0u; index < existing.entries.size(); ++index) {
-        existingEntries.push_back(tokenizeIniEntry(existing.entries[index].key, existing.entries[index].value));
-        existingGroups[existingEntries.back().shape].push_back(index);
-    }
-    for (std::size_t index = 0u; index < incoming.entries.size(); ++index) {
-        incomingEntries.push_back(tokenizeIniEntry(incoming.entries[index].key,
-                                                   encodeIniText(incoming.entries[index].value)));
-        incomingGroups[incomingEntries.back().shape].push_back(index);
-    }
-    if (existingGroups.size() != incomingGroups.size()) return false;
-
-    TokenReuseMaps candidate = initial;
-    for (const auto& [shape, incomingIndexes] : incomingGroups) {
-        const auto match = existingGroups.find(shape);
-        if (match == existingGroups.end() || match->second.size() != incomingIndexes.size()) return false;
-        for (std::size_t position = 0u; position < incomingIndexes.size(); ++position) {
-            const auto& incomingReferences = incomingEntries[incomingIndexes[position]].references;
-            const auto& existingReferences = existingEntries[match->second[position]].references;
-            if (incomingReferences.size() != existingReferences.size()) return false;
-            for (std::size_t ref = 0u; ref < incomingReferences.size(); ++ref) {
-                if (!recordTokenReuse(candidate, incomingReferences[ref], existingReferences[ref])) return false;
-            }
-        }
-    }
-    result = std::move(candidate);
-    return true;
-}
-
-struct ReusedTokenTargets {
-    std::set<std::size_t> twoDa;
-    std::set<std::size_t> strRef;
-};
-
-std::optional<std::size_t> exactTokenKeyIndex(const std::string& key,
-                                              const std::string& prefix) {
-    if (!startsWithI(key, prefix) || key.size() == prefix.size()) return std::nullopt;
-    const std::string suffix = key.substr(prefix.size());
-    if (!std::all_of(suffix.begin(), suffix.end(), [](unsigned char ch) {
-            return std::isdigit(ch) != 0;
-        })) {
-        return std::nullopt;
-    }
-    return static_cast<std::size_t>(std::stoull(suffix));
-}
-
-std::set<std::size_t> reuseExistingStrRefTokens(PatchProject& project,
-                                                const ParsedIniDocument& existing) {
-    const auto* existingTlk = existing.findUniqueSection("TLKList");
-    auto* incomingTlk = const_cast<IniSection*>(project.findSection("TLKList"));
-    if (!existingTlk || !incomingTlk) return {};
-
-    std::unordered_map<std::string, std::size_t> existingByValue;
-    for (const auto& entry : existingTlk->entries) {
-        const auto index = exactTokenKeyIndex(entry.key, "StrRef");
-        if (index) existingByValue.emplace(entry.value, *index);
-    }
-
-    std::map<std::size_t, std::size_t> mapping;
-    for (const auto& entry : incomingTlk->entries) {
-        const auto sourceIndex = exactTokenKeyIndex(entry.key, "StrRef");
-        if (!sourceIndex) continue;
-        const auto match = existingByValue.find(encodeIniText(entry.value));
-        if (match != existingByValue.end()) mapping[*sourceIndex] = match->second;
-    }
-    if (mapping.empty()) return {};
-
-    applyProjectTokenMap(project, "StrRef", mapping);
-    std::set<std::size_t> preserved;
-    for (const auto& [source, target] : mapping) {
-        (void)source;
-        preserved.insert(target);
-    }
-    return preserved;
 }
 
 bool sectionNameExists(const ParsedIniDocument& doc, const std::string& name) {
@@ -825,14 +571,6 @@ std::string uniqueMergedSectionName(const ParsedIniDocument& doc,
 }
 
 std::string lowerKey(const std::string& value) { return lowerAscii(value); }
-
-bool isNumberedInstructionKey(const std::string& key,
-                              const std::string& prefix) {
-    if (!startsWithI(key, prefix) || key.size() == prefix.size()) return false;
-    return std::all_of(key.begin() + static_cast<std::ptrdiff_t>(prefix.size()),
-                       key.end(),
-                       [](unsigned char ch) { return std::isdigit(ch) != 0; });
-}
 
 bool entryValueReferencesHelperSection(const std::string& key) {
     static const std::array<std::string, 5u> prefixes = {
@@ -897,16 +635,37 @@ const ParsedIniEntry* findEntryWithValue(const ParsedIniSection& section, const 
     return nullptr;
 }
 
-bool sectionsEquivalent(const ParsedIniSection& existing, const IniSection& incoming) {
+struct CaptureMap {
+    TokenMap forward;
+    TokenMap reverse;
+
+    bool bind(std::size_t source, std::size_t target) {
+        const auto from = forward.find(source);
+        if (from != forward.end()) return from->second == target;
+        if (!reverse.emplace(target, source).second) return false;
+        forward.emplace(source, target);
+        return true;
+    }
+};
+
+bool sectionsEquivalent(const ParsedIniSection& existing, const IniSection& incoming,
+                        CaptureMap* captures = nullptr) {
     if (existing.entries.size() != incoming.entries.size()) return false;
     std::vector<bool> matched(existing.entries.size(), false);
     for (const auto& candidate : incoming.entries) {
-        const std::string encodedValue = encodeIniText(candidate.value);
+        const std::string value = trim(encodeIniText(candidate.value));
+        const auto source = captures ? captureIndex(candidate.key, value) : std::nullopt;
         bool found = false;
         for (std::size_t index = 0u; index < existing.entries.size(); ++index) {
             if (matched[index]) continue;
             const auto& current = existing.entries[index];
-            if (!iequals(current.key, candidate.key) || current.value != encodedValue) continue;
+            if (current.value != value) continue;
+            if (source) {
+                const auto target = tokenIndex(current.key, "2DAMEMORY");
+                if (!target || !captures->bind(*source, *target)) continue;
+            } else if (!iequals(current.key, candidate.key)) {
+                continue;
+            }
             matched[index] = true;
             found = true;
             break;
@@ -931,9 +690,117 @@ bool isGeneratedHelperVariant(const std::string& candidate, const std::string& b
                        [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
-ReusedTokenTargets reuseExistingHelperSections(PatchProject& project,
-                                                const ParsedIniDocument& existing) {
-    TokenReuseMaps mappings;
+struct PatchSections {
+    std::unordered_map<std::string, std::set<std::size_t>> gffCaptures;
+    std::unordered_set<std::string> ssf;
+    std::unordered_map<std::string, std::set<std::string>> fieldOwners;
+
+    template<class Project>
+    explicit PatchSections(const Project& project) {
+        std::unordered_set<std::string> gff;
+        std::unordered_map<std::string, std::vector<std::string>> children;
+        std::unordered_map<std::string, std::vector<std::size_t>> captures;
+        for (const auto& section : project.sections) {
+            const auto name = lowerKey(section.name);
+            for (const auto& entry : section.entries) {
+                if (name == "gfflist") gff.insert(lowerKey(entry.value));
+                else if (name == "ssflist") ssf.insert(lowerKey(entry.value));
+                else if (isNumberedInstructionKey(entry.key, "AddField"))
+                    children[name].push_back(lowerKey(entry.value));
+                else if (const auto id = captureIndex(entry.key, entry.value))
+                    captures[name].push_back(*id);
+            }
+        }
+        for (const auto& file : gff) {
+            std::vector<std::string> pending{file};
+            while (!pending.empty()) {
+                auto parent = std::move(pending.back());
+                pending.pop_back();
+                const auto ids = captures.find(parent);
+                if (ids != captures.end())
+                    gffCaptures[file].insert(ids->second.begin(), ids->second.end());
+                const auto fields = children.find(parent);
+                if (fields == children.end()) continue;
+                for (const auto& child : fields->second)
+                    if (fieldOwners[child].insert(file).second) pending.push_back(child);
+            }
+        }
+    }
+};
+
+struct TokenIds {
+    std::set<std::size_t> memory;
+    std::set<std::size_t> strRefs;
+};
+
+TokenIds definedTokens(const ParsedIniDocument& document) {
+    TokenIds ids;
+    for (const auto& section : document.sections) {
+        const bool tlk = iequals(section.name, "TLKList");
+        for (const auto& entry : section.entries) {
+            if (const auto index = tokenIndex(entry.key, tlk ? "StrRef" : "2DAMEMORY"))
+                (tlk ? ids.strRefs : ids.memory).insert(*index);
+        }
+    }
+    return ids;
+}
+
+bool isDialogueLinkIndex(const std::string& path) {
+    if (!iequals(leafOf(path), "Index")) return false;
+    const auto list = leafOf(parentPathOf(parentPathOf(path)));
+    return iequals(list, "StartingList") || iequals(list, "RepliesList") || iequals(list, "EntriesList");
+}
+
+// Only the instruction slots emitted by the editors carry references. In
+// particular, a dialogue line or table cell can itself read "StrRef1".
+template<class Memory, class StrRef>
+void visitProjectTokens(PatchProject& project, const PatchSections& sections,
+                        Memory memory, StrRef strRef) {
+    for (auto& section : project.sections) {
+        const auto name = lowerKey(section.name);
+        if (name == "tlklist") {
+            for (auto& entry : section.entries)
+                if (const auto id = tokenIndex(entry.key, "StrRef")) strRef(entry.key, *id);
+        } else if (sections.ssf.count(name)) {
+            for (auto& entry : section.entries) {
+                if (entry.key.rfind("!", 0) == 0u) continue;
+                if (const auto id = tokenIndex(entry.value, "StrRef")) strRef(entry.value, *id);
+            }
+        } else if (const auto file = sections.gffCaptures.find(name); file != sections.gffCaptures.end()) {
+            for (auto& entry : section.entries) {
+                const auto target = tokenIndex(entry.key, "2DAMEMORY");
+                if (target ? !file->second.count(*target) : !isDialogueLinkIndex(entry.key)) continue;
+                const auto source = tokenIndex(entry.value, "2DAMEMORY");
+                if (!source || !file->second.count(*source)) continue;
+                if (target) memory(entry.key, *target);
+                memory(entry.value, *source);
+            }
+        } else if (sections.fieldOwners.count(name)) {
+            for (auto& entry : section.entries)
+                if (const auto id = captureIndex(entry.key, entry.value)) memory(entry.key, *id);
+        }
+    }
+}
+
+void remapProjectTokens(PatchProject& project, const ParsedIniDocument& document,
+                        const PatchSections& sections, TokenMap reusedMemory) {
+    const auto reserved = definedTokens(document);
+    TokenIds incoming;
+    visitProjectTokens(project, sections,
+        [&](const std::string&, std::size_t id) { incoming.memory.insert(id); },
+        [&](const std::string&, std::size_t id) { incoming.strRefs.insert(id); });
+
+    const auto memory = allocateTokenMap(reserved.memory, incoming.memory, 1u, std::move(reusedMemory));
+    const auto strRefs = allocateTokenMap(reserved.strRefs, incoming.strRefs, 0u, existingStrRefs(project, document));
+    visitProjectTokens(project, sections,
+        [&](std::string& text, std::size_t id) { text = "2DAMEMORY" + std::to_string(memory.at(id)); },
+        [&](std::string& text, std::size_t id) { text = "StrRef" + std::to_string(strRefs.at(id)); });
+}
+
+void resolveProjectSections(PatchProject& project, const ParsedIniDocument& existing) {
+    const PatchSections incomingSections(project);
+    const PatchSections existingSections(existing);
+    CaptureMap captures;
     std::unordered_map<std::string, std::string> renames;
     std::unordered_set<std::string> usedExistingSections;
     const auto mergeable = mergeableSectionNames(project);
@@ -966,9 +833,18 @@ ReusedTokenTargets reuseExistingHelperSections(PatchProject& project,
         for (const auto* candidateSection : candidates) {
             if (usedExistingSections.count(lowerKey(candidateSection->name)) != 0u) continue;
             if (!iequals(candidateSection->name, section.name) && project.findSection(candidateSection->name)) continue;
-            TokenReuseMaps candidateMappings;
-            if (!tokenEquivalentSections(*candidateSection, incoming, mappings, candidateMappings)) continue;
-            mappings = std::move(candidateMappings);
+            const auto owner = incomingSections.fieldOwners.find(name);
+            if (owner != incomingSections.fieldOwners.end()) {
+                CaptureMap candidate = captures;
+                if (!sectionsEquivalent(*candidateSection, incoming, &candidate)) continue;
+                if (candidate.forward.size() != captures.forward.size()) {
+                    const auto target = existingSections.fieldOwners.find(lowerKey(candidateSection->name));
+                    if (target == existingSections.fieldOwners.end() || target->second != owner->second) continue;
+                }
+                captures = std::move(candidate);
+            } else if (!sectionsEquivalent(*candidateSection, incoming)) {
+                continue;
+            }
             usedExistingSections.insert(lowerKey(candidateSection->name));
             if (!iequals(candidateSection->name, section.name)) {
                 renames[lowerKey(section.name)] = candidateSection->name;
@@ -981,20 +857,10 @@ ReusedTokenTargets reuseExistingHelperSections(PatchProject& project,
     };
     for (const auto& section : project.sections) resolve(section);
 
-    applyProjectTokenMap(project, "2DAMEMORY", mappings.twoDa);
-    applyProjectTokenMap(project, "StrRef", mappings.strRef);
+    // Allocate from the original IDs. A reused number can also be the source
+    // of an unrelated incoming assignment.
+    remapProjectTokens(project, existing, incomingSections, std::move(captures.forward));
     applySectionRenames(project, renames);
-
-    ReusedTokenTargets result;
-    for (const auto& [source, target] : mappings.twoDa) {
-        (void)source;
-        result.twoDa.insert(target);
-    }
-    for (const auto& [source, target] : mappings.strRef) {
-        (void)source;
-        result.strRef.insert(target);
-    }
-    return result;
 }
 
 void normalizeIncomingSectionNames(PatchProject& project, const ParsedIniDocument& existing) {
@@ -1136,7 +1002,7 @@ void mergeSectionEntries(ParsedIniSection& target,
             continue;
         }
         ParsedIniEntry* existing = matchingKeys.front();
-        if (existing->value == encodedValue) continue;
+        if (existing->value == trim(encodedValue)) continue;
 
         if (const auto prefix = numberedInstructionPrefix(key)) {
             key = nextAvailableNumberedKey(target, *prefix);
@@ -1165,20 +1031,7 @@ IniMergeReport mergeProjectIntoDocument(const PatchProject& input,
     report.mergedExisting = true;
     PatchProject project = input;
 
-    // Reuse an existing StrRef token when it already points at the same
-    // append/replace payload index.
-    auto reusedStrRefs = reuseExistingStrRefTokens(project, document);
-
-    // A prior export may already contain this generated helper with tokens that
-    // were renumbered to avoid collisions. Reuse those semantic token numbers
-    // before allocating new ones, so exporting the same project again remains
-    // idempotent.
-    const auto reusedHelpers = reuseExistingHelperSections(project, document);
-    reusedStrRefs.insert(reusedHelpers.strRef.begin(), reusedHelpers.strRef.end());
-
-    // Original TSLPatcher reserves 2DAMEMORY0. StrRef0 is valid.
-    remapProjectTokens(project, document, "2DAMEMORY", 1u, reusedHelpers.twoDa);
-    remapProjectTokens(project, document, "StrRef", 0u, reusedStrRefs);
+    resolveProjectSections(project, document);
 
     // Helper equivalence must be evaluated after token normalization. Otherwise
     // an already merged helper can be mistaken for a new section solely because
